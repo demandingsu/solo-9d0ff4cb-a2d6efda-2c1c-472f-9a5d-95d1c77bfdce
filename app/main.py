@@ -10,20 +10,30 @@
 
 from __future__ import annotations
 
+import json
 import threading
 from collections.abc import Callable
 from contextlib import asynccontextmanager, contextmanager
 from typing import Any
 
-from fastapi import Depends, FastAPI, HTTPException
-from fastapi.responses import RedirectResponse
+from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import RedirectResponse, Response
+from pydantic import ValidationError
 
 from . import db as dbmod
+from .audio import WavError, parse_wav, wav_with_samples
 from .matching import Analysis, Segment, analyze
 from .schemas import (
     AnalysisView,
     ClaimIn,
+    ClaimListView,
     ClaimView,
+    DeliverableView,
+    DeliverablesIn,
+    DeliverablesListView,
+    DeliverablesResult,
+    AudioInfoView,
     ListView,
     MeetingIn,
     MeetingView,
@@ -32,6 +42,9 @@ from .schemas import (
     SegmentView,
     SegmentsIn,
 )
+from .storage import AudioStore
+
+MAX_WAV_BYTES = 256 * 1024 * 1024  # 单次成品 WAV 上限
 
 
 @asynccontextmanager
@@ -42,6 +55,15 @@ async def lifespan(_app: FastAPI):
     # 测试缝：重算事务提交前回调（生产环境为 None）。
     # 回调签名：hook(meeting_id, old_version, analysis)
     app.state.recompute_hook: Callable[..., None] | None = None
+    # 测试缝：成品上传完成校验、写库之前回调，用于验证"接收时旧成品仍可下载"。
+    # 回调签名：hook(meeting_id, phase)
+    app.state.upload_hook: Callable[..., None] | None = None
+    # 测试缝：下载已读取起始版本、释放读计数之前回调，用于验证在途下载语义。
+    # 回调签名：hook(meeting_id, statement_no, audio_blob_id)
+    app.state.download_hook: Callable[..., None] | None = None
+    app.state.audio_store = AudioStore()
+    # 重启后清理无成品引用的旧音频；仍被成品引用的音频原样保留。
+    app.state.audio_store.sweep_orphans()
     yield
 
 
@@ -50,10 +72,13 @@ app = FastAPI(
     description=(
         "录入会议发言编号与译音片段（录制序号 + 候选发言编号范围），"
         "按顺序一致的可行配对生成补录单；支持现场补交、按原序号并入、"
-        "补录认领与版本化生效单。"
+        "补录认领与版本化生效单。译员可按句认领补录后整批交回 16 位 PCM WAV，"
+        "编辑按发言号下载单句（只取该采样帧区间，存储不按句复制录音）。"
     ),
-    version="1.0.0",
+    version="1.1.0",
     lifespan=lifespan,
+    # 成品 WAV 上限之外再给 multipart 头留余量；超限在解析阶段即返回 413。
+    max_body_size=MAX_WAV_BYTES + 16 * 1024 * 1024,
 )
 
 
@@ -211,6 +236,64 @@ def _publish_list(
         [(list_id, x) for x in result.re_record_list],
     )
     return conn.execute("SELECT * FROM lists WHERE id=?", (list_id,)).fetchone()
+
+
+# --------------------------------------------------------------------------- #
+# 成品（交付音频）读取辅助
+# --------------------------------------------------------------------------- #
+
+def _deliverable_view(row: Any, meeting_id: int) -> DeliverableView:
+    return DeliverableView(
+        statement_no=row["statement_no"],
+        start_frame=row["sample_start"],
+        end_frame=row["sample_end"],
+        duration_frames=row["sample_end"] - row["sample_start"],
+        submitted_at=row["created_at"],
+        download_path=(
+            f"/api/meetings/{meeting_id}/claims/"
+            f"{row['statement_no']}/audio"
+        ),
+    )
+
+
+def _deliverable_rows(conn, meeting_id: int) -> dict[int, Any]:
+    rows = conn.execute(
+        "SELECT * FROM deliverables WHERE meeting_id=?", (meeting_id,)
+    ).fetchall()
+    return {r["statement_no"]: r for r in rows}
+
+
+def _claims_with_deliverables(conn, meeting_id: int) -> list[ClaimListView]:
+    """认领列表：按发言号标出是否已有成品。"""
+    rows = conn.execute(
+        "SELECT * FROM claims WHERE meeting_id=? ORDER BY id", (meeting_id,)
+    ).fetchall()
+    delivered = _deliverable_rows(conn, meeting_id)
+    out: list[ClaimListView] = []
+    for r in rows:
+        d = delivered.get(r["statement_no"])
+        out.append(
+            ClaimListView(
+                claim_id=r["id"],
+                meeting_id=meeting_id,
+                statement_no=r["statement_no"],
+                list_version=r["list_version"],
+                created_at=r["created_at"],
+                has_deliverable=d is not None,
+                deliverable=_deliverable_view(d, meeting_id) if d is not None else None,
+            )
+        )
+    return out
+
+
+def _audio_info_view(row: Any) -> AudioInfoView:
+    return AudioInfoView(
+        audio_blob_id=row["id"],
+        nchannels=row["nchannels"],
+        sampwidth=row["sampwidth"],
+        framerate=row["framerate"],
+        nframes=row["nframes"],
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -546,24 +629,229 @@ def claim_statement(
 
 @app.get(
     "/api/meetings/{meeting_id}/claims",
-    response_model=list[ClaimView],
+    response_model=list[ClaimListView],
     tags=["补录认领"],
 )
-def list_claims(meeting_id: int, conn=Depends(get_conn)) -> list[ClaimView]:
+def list_claims(meeting_id: int, conn=Depends(get_conn)) -> list[ClaimListView]:
     _require_meeting(conn, meeting_id)
-    rows = conn.execute(
-        "SELECT * FROM claims WHERE meeting_id=? ORDER BY id", (meeting_id,)
-    ).fetchall()
-    return [
-        ClaimView(
-            claim_id=r["id"],
-            meeting_id=meeting_id,
-            statement_no=r["statement_no"],
-            list_version=r["list_version"],
-            created_at=r["created_at"],
+    return _claims_with_deliverables(conn, meeting_id)
+
+
+# --------------------------------------------------------------------------- #
+# 成品提交与按发言号下载
+# --------------------------------------------------------------------------- #
+
+@app.post(
+    "/api/meetings/{meeting_id}/claims/deliverables",
+    response_model=DeliverablesResult,
+    status_code=201,
+    tags=["成品交付"],
+)
+def submit_deliverables(
+    meeting_id: int,
+    audio: UploadFile = File(..., description="16 位 PCM WAV，整批录在一份里"),
+    segments: str = Form(
+        ...,
+        description=(
+            "JSON 数组：[{\"statement_no\":4,\"start_frame\":0,"
+            "\"end_frame\":48000}, ...]；区间含起点不含终点"
+        ),
+        examples=[
+            '[{"statement_no":4,"start_frame":0,"end_frame":48000},'
+            '{"statement_no":8,"start_frame":48000,"end_frame":96000}]'
+        ],
+    ),
+    conn=Depends(get_conn),
+) -> DeliverablesResult:
+    """整批提交成品：校验 → 全部通过才原子写入；任一句失败沿用原状态。
+
+    同步路由：FastAPI 会放到线程池执行，避免读 WAV/写库这类阻塞操作
+    占住事件循环；会议锁也只在线程池内竞争。
+    """
+    try:
+        raw_meta = json.loads(segments)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=422, detail=f"segments 不是合法 JSON: {exc}") from exc
+    try:
+        payload = DeliverablesIn.model_validate({"segments": raw_meta})
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=jsonable_encoder(exc.errors())) from exc
+
+    raw = audio.file.read(MAX_WAV_BYTES + 1)
+    audio.file.close()
+    if len(raw) > MAX_WAV_BYTES:
+        raise HTTPException(status_code=413, detail="WAV 文件过大")
+    try:
+        wav = parse_wav(raw)
+    except WavError as exc:
+        raise HTTPException(status_code=422, detail=f"WAV 校验失败: {exc}") from exc
+    with locked_meeting(meeting_id):
+        _require_meeting(conn, meeting_id)
+
+        # 只收本场已领发言；每句标一次
+        claimed = {
+            r["statement_no"]
+            for r in conn.execute(
+                "SELECT statement_no FROM claims WHERE meeting_id=?",
+                (meeting_id,),
+            ).fetchall()
+        }
+        seen: set[int] = set()
+        errors: list[str] = []
+        for seg in payload.segments:
+            if seg.statement_no not in claimed:
+                errors.append(f"发言 {seg.statement_no} 尚未被认领，不能提交成品")
+            if seg.statement_no in seen:
+                errors.append(f"发言 {seg.statement_no} 在本次提交中重复出现")
+            seen.add(seg.statement_no)
+            # 区间须落在实际可读帧内（含起点、不含终点）
+            if seg.end_frame > wav.nframes:
+                errors.append(
+                    f"发言 {seg.statement_no} 的区间 [{seg.start_frame}, "
+                    f"{seg.end_frame}) 超出可读帧数 {wav.nframes}"
+                )
+        ordered = sorted(payload.segments, key=lambda s: s.statement_no)
+        # 区间互不重叠：按起点排序后逐对检查（任意两句都不得重叠）
+        by_start = sorted(ordered, key=lambda s: (s.start_frame, s.end_frame))
+        for prev, nxt in zip(by_start, by_start[1:]):
+            if nxt.start_frame < prev.end_frame:
+                errors.append(
+                    f"发言 {prev.statement_no} 与 {nxt.statement_no} 的区间重叠"
+                )
+        if errors:
+            raise HTTPException(status_code=422, detail=errors)
+
+        # 测试缝：接收后、写库前——此刻旧成品必须仍可下载
+        if app.state.upload_hook is not None:
+            app.state.upload_hook(meeting_id, "validated")
+
+        existing = _deliverable_rows(conn, meeting_id)
+        replaced = sorted(
+            s.statement_no for s in ordered if s.statement_no in existing
         )
-        for r in rows
-    ]
+        old_blob_ids = {
+            existing[s.statement_no]["audio_blob_id"]
+            for s in ordered
+            if s.statement_no in existing
+        }
+
+        with dbmod.transaction(conn):
+            cur = conn.execute(
+                "INSERT INTO audio_blobs(meeting_id, nchannels, sampwidth, "
+                "framerate, nframes, data) VALUES(?,?,?,?,?,?)",
+                (
+                    meeting_id,
+                    wav.nchannels,
+                    wav.sampwidth,
+                    wav.framerate,
+                    wav.nframes,
+                    wav.data,
+                ),
+            )
+            blob_id = cur.lastrowid
+            # 本次提交的几句一起替换；未提交的旧成品保持不动。
+            # 任一句失败整个事务回滚：新 WAV 不落库、原成品状态不变。
+            conn.executemany(
+                "INSERT INTO deliverables(meeting_id, statement_no, "
+                "audio_blob_id, sample_start, sample_end) VALUES(?,?,?,?,?) "
+                "ON CONFLICT(meeting_id, statement_no) DO UPDATE SET "
+                "audio_blob_id=excluded.audio_blob_id, "
+                "sample_start=excluded.sample_start, "
+                "sample_end=excluded.sample_end, "
+                "created_at=datetime('now')",
+                [
+                    (meeting_id, s.statement_no, blob_id,
+                     s.start_frame, s.end_frame)
+                    for s in ordered
+                ],
+            )
+            delivered = _deliverable_rows(conn, meeting_id)
+            claims = _claims_with_deliverables(conn, meeting_id)
+            blob_row = conn.execute(
+                "SELECT * FROM audio_blobs WHERE id=?", (blob_id,)
+            ).fetchone()
+
+        # 提交成功后才释放旧音频；有下载在途则推迟到下载结束
+        app.state.audio_store.free_when_unreferenced(old_blob_ids)
+
+    return DeliverablesResult(
+        meeting_id=meeting_id,
+        statements=sorted(seen),
+        replaced_statements=replaced,
+        audio=_audio_info_view(blob_row),
+        deliverables=[_deliverable_view(delivered[s], meeting_id) for s in sorted(seen)],
+        claims=claims,
+    )
+
+
+@app.get(
+    "/api/meetings/{meeting_id}/claims/{statement_no}/audio",
+    tags=["成品交付"],
+    response_class=Response,
+    responses={200: {"content": {"audio/wav": {}}}},
+)
+def download_deliverable(
+    meeting_id: int, statement_no: int, conn=Depends(get_conn)
+) -> Response:
+    """按发言号下载单句 WAV：只取该段区间样点，存储中不复制整份录音。"""
+    _require_meeting(conn, meeting_id)
+    store: AudioStore = app.state.audio_store
+    row = store.open_snapshot(conn, meeting_id, statement_no)
+    if row is None:
+        conn.rollback()
+        raise HTTPException(status_code=404, detail="该发言尚无成品")
+    blob_id = row["audio_blob_id"]
+    try:
+        block_align = row["nchannels"] * row["sampwidth"]
+        start_byte = row["sample_start"] * block_align
+        length = (row["sample_end"] - row["sample_start"]) * block_align
+        # 测试缝：已读到起始版本，但样点尚未取出——此时允许提交重录，
+        # 用来验证在途下载读到的仍是开始时的版本。
+        if app.state.download_hook is not None:
+            app.state.download_hook(meeting_id, statement_no, blob_id)
+        # 在同一个读事务里按帧区间只取该段样点字节。
+        # 若读区间为空（数据不完整），不使用下标取 None。
+        got = conn.execute(
+            "SELECT substr(data, ?, ?) AS chunk FROM audio_blobs WHERE id=?",
+            (start_byte + 1, length, blob_id),
+        ).fetchone()
+        samples = got["chunk"] if got is not None else None
+        if samples is None or len(samples) != length:
+            raise HTTPException(status_code=500, detail="成品音频数据不完整")
+        body = wav_with_samples(samples, row["nchannels"], row["framerate"])
+    finally:
+        conn.rollback()  # 结束读事务（不写库）
+        store.release(blob_id)
+
+    filename = f"statement-{statement_no}.wav"
+    return Response(
+        content=body,
+        media_type="audio/wav",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@app.get(
+    "/api/meetings/{meeting_id}/deliverables",
+    response_model=DeliverablesListView,
+    tags=["成品交付"],
+)
+def list_deliverables(
+    meeting_id: int, conn=Depends(get_conn)
+) -> DeliverablesListView:
+    """本场成品清单（含音频元数据）。"""
+    _require_meeting(conn, meeting_id)
+    delivered = _deliverable_rows(conn, meeting_id)
+    return DeliverablesListView(
+        meeting_id=meeting_id,
+        deliverables=[
+            _deliverable_view(delivered[s], meeting_id) for s in sorted(delivered)
+        ],
+    )
+
 
 
 # --------------------------------------------------------------------------- #
